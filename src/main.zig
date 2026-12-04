@@ -400,7 +400,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const load_mtp: bool = dflash_dir.len == 0 and (if (use_expert_cache)
         (mtp > 0 or std.mem.eql(u8, command, "longctx"))
     else
-        (mtp > 0 or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "longctx") or std.mem.eql(u8, command, "serve")));
+        (mtp > 0 or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "longctx")));
     if (!model_weights.load(model_directory, quant_mode, load_mtp, embed_on_host, use_expert_cache, ablation_path)) return 1;
     defer model_weights.deinit();
 

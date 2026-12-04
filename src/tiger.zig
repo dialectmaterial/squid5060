@@ -132,8 +132,11 @@ pub const SO_RCVTIMEO: i32 = 20;
 pub const SO_SNDTIMEO: i32 = 21;
 pub const IPPROTO_TCP: i32 = 6;
 pub const TCP_NODELAY: i32 = 1;
+pub const MSG_PEEK: i32 = 0x2;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 pub const EINTR: i32 = 4;
+
+pub const PthreadT = usize;
 
 pub const SIGINT: i32 = 2;
 pub const SIGPIPE: i32 = 13;
@@ -165,6 +168,9 @@ pub extern "c" fn recv(fd: i32, buffer: [*]u8, length: usize, flags: i32) isize;
 pub extern "c" fn send(fd: i32, buffer: [*]const u8, length: usize, flags: i32) isize;
 pub extern "c" fn inet_pton(af: i32, src: [*:0]const u8, dst: *u32) i32;
 pub extern "c" fn signal(signum: i32, handler: SignalHandler) SignalHandler;
+pub extern "c" fn pipe(fds: *[2]i32) i32;
+pub extern "c" fn pthread_create(thread: *PthreadT, attr: ?*const anyopaque, start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque, arg: ?*anyopaque) i32;
+pub extern "c" fn pthread_join(thread: PthreadT, retval: ?*?*anyopaque) i32;
 pub extern "c" fn __errno_location() *i32;
 
 pub inline fn htons(value: u16) u16 {

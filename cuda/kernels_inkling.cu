@@ -4094,11 +4094,50 @@ static void dispatch_attn_cluster_m_cs(const AttnClusterParams& p, int B, cudaSt
     }
 }
 
+template <int KV_FMT>
+static bool supports_attn_cluster_16() {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    if (get_attn_cluster_sm_count() < 64) {
+        cached = 0;
+        return false;
+    }
+    // Probe driver/hardware cluster limit using the largest M=8 smem footprint.
+    // Cards like RTX 5080 (GB203, 84 SMs) cap cluster size below 16 (CUDA error 912);
+    // fall back to CS=8 automatically whenever max_cluster < 16.
+    constexpr size_t SMEM_MAX = AttnClusterSmem<8, 16>::BYTES;
+    cudaError_t e1 = cudaFuncSetAttribute(
+        attn_cluster_decode_kernel<8, true, KV_FMT, 16>,
+        cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    cudaError_t e2 = cudaSuccess;
+    if constexpr (SMEM_MAX > 48 * 1024) {
+        e2 = cudaFuncSetAttribute(
+            attn_cluster_decode_kernel<8, true, KV_FMT, 16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(SMEM_MAX));
+    }
+    int max_cluster = 0;
+    cudaError_t e3 = cudaErrorNotSupported;
+    if (e1 == cudaSuccess && e2 == cudaSuccess) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(16, NUM_KV_HEADS);
+        cfg.blockDim = AC_NT;
+        cfg.dynamicSmemBytes = SMEM_MAX;
+        e3 = cudaOccupancyMaxPotentialClusterSize(
+            &max_cluster,
+            attn_cluster_decode_kernel<8, true, KV_FMT, 16>,
+            &cfg);
+    }
+    (void)cudaGetLastError();
+    cached = (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess && max_cluster >= 16) ? 1 : 0;
+    return cached != 0;
+}
+
 template <bool FULL, int KV_FMT>
 static void dispatch_attn_cluster_m(const AttnClusterParams& p, int B, cudaStream_t stream) {
     const int sms = get_attn_cluster_sm_count();
     if constexpr (FULL) {
-        if (sms >= 64) {
+        if (supports_attn_cluster_16<KV_FMT>()) {
             dispatch_attn_cluster_m_cs<true, KV_FMT, 16>(p, B, stream);
             return;
         }

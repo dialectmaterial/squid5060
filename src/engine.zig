@@ -1420,62 +1420,66 @@ pub const Engine = struct {
         self.restore_local_state_buf(ckpt.data);
     }
 
-    fn copy_global_kv_buf(self: *Engine, buf: []u8, token_count: u32, save_d2h: bool) void {
-        tiger.assert(self.prefix_cache.enabled and token_count > 0 and token_count <= self.context_tokens_max);
-        const sz = global_kv_bytes_for_tokens(self.kv_format, token_count);
+    fn copy_global_kv_buf(self: *Engine, buf: []u8, saved_tokens: u32, copy_tokens: u32, save_d2h: bool) void {
+        tiger.assert(self.prefix_cache.enabled and copy_tokens > 0 and copy_tokens <= saved_tokens and saved_tokens <= self.context_tokens_max);
+        const saved_sz = global_kv_bytes_for_tokens(self.kv_format, saved_tokens);
+        const copy_sz = global_kv_bytes_for_tokens(self.kv_format, copy_tokens);
         var off: usize = 0;
 
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
             if (!self.schedule[vi].is_global or (self.share_loop_kv and is_shared_loop_global_visit(vi))) continue;
             if (save_d2h) {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_cache[vi].?, sz.data, self.stream));
-                off += sz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.v_cache[vi].?, sz.data, self.stream));
-                off += sz.data;
-                if (sz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_scale[vi].?, sz.scale, self.stream));
-                    off += sz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.v_scale[vi].?, sz.scale, self.stream));
-                    off += sz.scale;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_cache[vi].?, copy_sz.data, self.stream));
+                off += saved_sz.data;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.v_cache[vi].?, copy_sz.data, self.stream));
+                off += saved_sz.data;
+                if (saved_sz.scale > 0) {
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_scale[vi].?, copy_sz.scale, self.stream));
+                    off += saved_sz.scale;
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.v_scale[vi].?, copy_sz.scale, self.stream));
+                    off += saved_sz.scale;
                 }
             } else {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_cache[vi].?, @ptrCast(buf[off..].ptr), sz.data, self.stream));
-                off += sz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_cache[vi].?, @ptrCast(buf[off..].ptr), sz.data, self.stream));
-                off += sz.data;
-                if (sz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_scale[vi].?, @ptrCast(buf[off..].ptr), sz.scale, self.stream));
-                    off += sz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_scale[vi].?, @ptrCast(buf[off..].ptr), sz.scale, self.stream));
-                    off += sz.scale;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_cache[vi].?, @ptrCast(buf[off..].ptr), copy_sz.data, self.stream));
+                off += saved_sz.data;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_cache[vi].?, @ptrCast(buf[off..].ptr), copy_sz.data, self.stream));
+                off += saved_sz.data;
+                if (saved_sz.scale > 0) {
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_scale[vi].?, @ptrCast(buf[off..].ptr), copy_sz.scale, self.stream));
+                    off += saved_sz.scale;
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_scale[vi].?, @ptrCast(buf[off..].ptr), copy_sz.scale, self.stream));
+                    off += saved_sz.scale;
                 }
             }
         }
         if (self.ds_f_ring != null) {
-            const ds_tokens: u32 = @min(token_count, @as(u32, @intCast(self.ds_kv_cap[1])));
-            const dsz = global_kv_bytes_for_tokens(self.kv_format, ds_tokens);
+            const ds_cap: u32 = @intCast(self.ds_kv_cap[1]);
+            const saved_ds_tokens: u32 = @min(saved_tokens, ds_cap);
+            const copy_ds_tokens: u32 = @min(copy_tokens, ds_cap);
+            const saved_dsz = global_kv_bytes_for_tokens(self.kv_format, saved_ds_tokens);
+            const copy_dsz = global_kv_bytes_for_tokens(self.kv_format, copy_ds_tokens);
             if (save_d2h) {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_k_cache[1].?, dsz.data, self.stream));
-                off += dsz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_v_cache[1].?, dsz.data, self.stream));
-                off += dsz.data;
-                if (dsz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_k_scale[1].?, dsz.scale, self.stream));
-                    off += dsz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_v_scale[1].?, dsz.scale, self.stream));
-                    off += dsz.scale;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_k_cache[1].?, copy_dsz.data, self.stream));
+                off += saved_dsz.data;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_v_cache[1].?, copy_dsz.data, self.stream));
+                off += saved_dsz.data;
+                if (saved_dsz.scale > 0) {
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_k_scale[1].?, copy_dsz.scale, self.stream));
+                    off += saved_dsz.scale;
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_v_scale[1].?, copy_dsz.scale, self.stream));
+                    off += saved_dsz.scale;
                 }
             } else {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_cache[1].?, @ptrCast(buf[off..].ptr), dsz.data, self.stream));
-                off += dsz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_cache[1].?, @ptrCast(buf[off..].ptr), dsz.data, self.stream));
-                off += dsz.data;
-                if (dsz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_scale[1].?, @ptrCast(buf[off..].ptr), dsz.scale, self.stream));
-                    off += dsz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_scale[1].?, @ptrCast(buf[off..].ptr), dsz.scale, self.stream));
-                    off += dsz.scale;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_cache[1].?, @ptrCast(buf[off..].ptr), copy_dsz.data, self.stream));
+                off += saved_dsz.data;
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_cache[1].?, @ptrCast(buf[off..].ptr), copy_dsz.data, self.stream));
+                off += saved_dsz.data;
+                if (saved_dsz.scale > 0) {
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_scale[1].?, @ptrCast(buf[off..].ptr), copy_dsz.scale, self.stream));
+                    off += saved_dsz.scale;
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_scale[1].?, @ptrCast(buf[off..].ptr), copy_dsz.scale, self.stream));
+                    off += saved_dsz.scale;
                 }
             }
         }
@@ -1485,7 +1489,7 @@ pub const Engine = struct {
 
     fn copy_global_kv_shield(self: *Engine, token_count: u32, save_d2h: bool) void {
         tiger.assert(token_count <= side_shield_max_tokens);
-        self.copy_global_kv_buf(self.prefix_cache.side_shield_buf, token_count, save_d2h);
+        self.copy_global_kv_buf(self.prefix_cache.side_shield_buf, token_count, token_count, save_d2h);
     }
 
     /// Snapshot the current live conversation (tokens + local state + optional prefill_end local state + full global KV)
@@ -1580,7 +1584,7 @@ pub const Engine = struct {
             sl.prefill_len = 0;
         }
 
-        self.copy_global_kv_buf(sl.global_kv, park_len, true);
+        self.copy_global_kv_buf(sl.global_kv, park_len, park_len, true);
         pc.parked_tick += 1;
         sl.len = park_len;
         sl.use_mtp = pc.session_use_mtp;
@@ -1606,7 +1610,7 @@ pub const Engine = struct {
 
         self.ensure_global_kv_cap(restore_len + 2048, 0);
         self.restore_local_state_buf(local_src);
-        self.copy_global_kv_buf(sl.global_kv, restore_len, false);
+        self.copy_global_kv_buf(sl.global_kv, sl.len, restore_len, false);
 
         @memcpy(pc.session_tokens[0..restore_len], sl.tokens[0..restore_len]);
         pc.session_len = restore_len;

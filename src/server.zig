@@ -24,6 +24,184 @@ const tool_calls_max: usize = 16;
 
 var g_stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var g_listen_fd: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
+var g_sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var g_parked_slots: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+const AcceptThreadCtx = struct {
+    listen_fd: i32,
+    work_write_fd: i32,
+    config: *const ServerConfig,
+};
+
+fn write_fd_to_pipe(pipe_fd: i32, client_fd: i32) bool {
+    const bytes: [4]u8 = @bitCast(client_fd);
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n: isize = tiger.write(pipe_fd, @ptrCast(&bytes[written]), bytes.len - written);
+        if (n < 0) {
+            if (tiger.get_errno() == tiger.EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        written += @intCast(n);
+    }
+    return true;
+}
+
+fn read_fd_from_pipe(pipe_fd: i32) ?i32 {
+    var bytes: [4]u8 = undefined;
+    var got: usize = 0;
+    while (got < bytes.len) {
+        const n: isize = tiger.read(pipe_fd, @ptrCast(&bytes[got]), bytes.len - got);
+        if (n < 0) {
+            if (tiger.get_errno() == tiger.EINTR) continue;
+            return null;
+        }
+        if (n == 0) return null;
+        got += @intCast(n);
+    }
+    return @bitCast(bytes);
+}
+
+fn is_fast_path_request(peek: []const u8) bool {
+    const line_end = std.mem.indexOf(u8, peek, "\r\n") orelse peek.len;
+    const req_line = peek[0..line_end];
+    const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse return false;
+    const method = req_line[0..sp1];
+    if (std.mem.eql(u8, method, "OPTIONS")) return true;
+    if (!std.mem.eql(u8, method, "GET")) return false;
+    const rest = req_line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    const full_path = rest[0..sp2];
+    const path = if (std.mem.indexOfScalar(u8, full_path, '?')) |q| full_path[0..q] else full_path;
+    return std.mem.eql(u8, path, "/health") or
+        std.mem.eql(u8, path, "/v1/models") or
+        std.mem.eql(u8, path, "/models");
+}
+
+fn handle_fast_connection(fd: i32, config: *const ServerConfig) void {
+    var fast_req_buf: [8192]u8 = undefined;
+    var fast_resp_buf: [4096]u8 = undefined;
+    const req = switch (read_http_request(fd, &fast_req_buf)) {
+        .ok => |parsed| parsed,
+        .bad_request => |msg| {
+            send_error_json(fd, 400, msg, "invalid_request_error", &fast_resp_buf);
+            return;
+        },
+        .payload_too_large => {
+            send_error_json(fd, 413, "Request headers too large", "invalid_request_error", &fast_resp_buf);
+            return;
+        },
+        .not_implemented => |msg| {
+            send_error_json(fd, 501, msg, "invalid_request_error", &fast_resp_buf);
+            return;
+        },
+        .closed => return,
+    };
+
+    if (std.mem.eql(u8, req.method, "OPTIONS")) {
+        _ = send_all(fd, "HTTP/1.1 204 No Content\r\n" ++
+            "Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n" ++
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+            "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
+        var bw = tiger.ByteWriter.init(&fast_resp_buf);
+        bw.append_slice("{\"status\":\"ok\",\"model\":");
+        bw.append_json_escaped(config.model_name);
+        bw.append_fmt(",\"max_context\":{d},\"mtp\":{d},\"sleeping\":{s},\"parked_slots\":{d},\"engine\":\"squid5060\",\"version\":\"{s}\"}}", .{
+            config.context_tokens_max,
+            config.default_mtp,
+            if (g_sleeping.load(.acquire)) "true" else "false",
+            g_parked_slots.load(.acquire),
+            constants.engine_version,
+        });
+        send_json_response(fd, 200, bw.slice());
+        return;
+    }
+
+    if (config.api_key.len > 0) {
+        const prefix = "Bearer ";
+        const authorized: bool = std.mem.startsWith(u8, req.auth_header, prefix) and
+            constant_time_eql(req.auth_header[prefix.len..], config.api_key);
+        if (!authorized) {
+            send_error_json(fd, 401, "Invalid API key", "authentication_error", &fast_resp_buf);
+            return;
+        }
+    }
+
+    if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
+        var bw = tiger.ByteWriter.init(&fast_resp_buf);
+        bw.append_slice("{\"object\":\"list\",\"data\":[{\"id\":");
+        bw.append_json_escaped(config.model_name);
+        bw.append_fmt(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"squid5060\",\"max_model_len\":{d}}}]}}", .{ tiger.epoch_seconds(), config.context_tokens_max });
+        send_json_response(fd, 200, bw.slice());
+        return;
+    }
+
+    send_error_json(fd, 404, "Unknown endpoint", "invalid_request_error", &fast_resp_buf);
+}
+
+fn accept_thread_main(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const ctx: *const AcceptThreadCtx = @ptrCast(@alignCast(arg.?));
+    const peek_timeout: tiger.Timeval = .{ .tv_sec = 2, .tv_usec = 0 };
+    const work_timeout: tiger.Timeval = .{ .tv_sec = 30, .tv_usec = 0 };
+
+    while (!g_stop_requested.load(.acquire)) {
+        var pfd = [_]tiger.PollFd{.{ .fd = ctx.listen_fd, .events = tiger.POLLIN, .revents = 0 }};
+        const prc: i32 = tiger.poll(&pfd, 1, 500);
+        if (prc == 0) continue;
+        if (prc < 0) {
+            if (g_stop_requested.load(.acquire)) break;
+            if (tiger.get_errno() == tiger.EINTR) continue;
+            break;
+        }
+        const client_fd: i32 = tiger.accept(ctx.listen_fd, null, null);
+        if (client_fd < 0) {
+            if (g_stop_requested.load(.acquire)) break;
+            if (tiger.get_errno() == tiger.EINTR) continue;
+            continue;
+        }
+        var nodelay: i32 = 1;
+        _ = tiger.setsockopt(client_fd, tiger.IPPROTO_TCP, tiger.TCP_NODELAY, @ptrCast(&nodelay), @sizeOf(i32));
+        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_RCVTIMEO, @ptrCast(&peek_timeout), @sizeOf(tiger.Timeval));
+        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_SNDTIMEO, @ptrCast(&peek_timeout), @sizeOf(tiger.Timeval));
+
+        var peek_buf: [256]u8 = undefined;
+        const pn: isize = tiger.recv(client_fd, &peek_buf, peek_buf.len, tiger.MSG_PEEK);
+        if (pn <= 0) {
+            _ = tiger.close(client_fd);
+            continue;
+        }
+        if (is_fast_path_request(peek_buf[0..@intCast(pn)])) {
+            handle_fast_connection(client_fd, ctx.config);
+            _ = tiger.close(client_fd);
+            continue;
+        }
+
+        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_RCVTIMEO, @ptrCast(&work_timeout), @sizeOf(tiger.Timeval));
+        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_SNDTIMEO, @ptrCast(&work_timeout), @sizeOf(tiger.Timeval));
+        if (!write_fd_to_pipe(ctx.work_write_fd, client_fd)) {
+            _ = tiger.close(client_fd);
+            break;
+        }
+    }
+
+    _ = tiger.close(ctx.work_write_fd);
+    return null;
+}
+
+fn effort_is_none(eff: []const u8) bool {
+    const trimmed = trim_ascii_ws(eff);
+    if (trimmed.len == 0) return true;
+    return eql_ignore_case(trimmed, "none") or
+        eql_ignore_case(trimmed, "off") or
+        std.mem.eql(u8, trimmed, "0") or
+        std.mem.eql(u8, trimmed, "0.0");
+}
 
 fn handle_signal(_: i32) callconv(.c) void {
     g_stop_requested.store(true, .release);
@@ -678,6 +856,16 @@ pub fn run_openai_server(
 
     g_listen_fd.store(listen_fd, .release);
     engine.enable_prefix_cache_with_slots(config.slot_keep);
+    g_sleeping.store(engine.sleeping, .release);
+    g_parked_slots.store(engine.parked_slot_count(), .release);
+
+    var work_pipe: [2]i32 = .{ -1, -1 };
+    if (tiger.pipe(&work_pipe) != 0) {
+        tiger.print_stderr("[server] Failed to create worker pipe\n", .{});
+        _ = tiger.close(listen_fd);
+        return 1;
+    }
+
     var buffers = ServerBuffers.init();
     defer buffers.deinit();
 
@@ -685,21 +873,36 @@ pub fn run_openai_server(
     if (prng_state == 0) prng_state = 0x9e3779b97f4a7c15;
     var last_activity_ns: u64 = tiger.clock_monotonic_ns();
 
+    var accept_ctx: AcceptThreadCtx = .{
+        .listen_fd = listen_fd,
+        .work_write_fd = work_pipe[1],
+        .config = &config,
+    };
+    var accept_tid: tiger.PthreadT = 0;
+    if (tiger.pthread_create(&accept_tid, null, accept_thread_main, @ptrCast(&accept_ctx)) != 0) {
+        tiger.print_stderr("[server] Failed to spawn accept/health thread\n", .{});
+        _ = tiger.close(work_pipe[0]);
+        _ = tiger.close(work_pipe[1]);
+        _ = tiger.close(listen_fd);
+        return 1;
+    }
+
     tiger.print_stdout(
         "[server] TigerStyle Zig OpenAI API listening on http://{s}:{d}/v1 (model={s}, ctx={d}, mtp={d}, idle_sleep={d}s, slot_keep={d}, zero-malloc=on)\n",
         .{ config.host, config.port, config.model_name, config.context_tokens_max, config.default_mtp, config.idle_sleep_secs, config.slot_keep },
     );
 
-    const sock_timeout: tiger.Timeval = .{ .tv_sec = 30, .tv_usec = 0 };
     while (!g_stop_requested.load(.acquire)) {
         if (config.idle_sleep_secs > 0 and !engine.sleeping) {
             const now_ns: u64 = tiger.clock_monotonic_ns();
             const idle_ns: u64 = @as(u64, config.idle_sleep_secs) * 1_000_000_000;
             if (now_ns >= last_activity_ns and (now_ns - last_activity_ns) >= idle_ns) {
                 engine.sleep_vram();
+                g_sleeping.store(engine.sleeping, .release);
+                g_parked_slots.store(engine.parked_slot_count(), .release);
             }
         }
-        var pfd = [_]tiger.PollFd{.{ .fd = listen_fd, .events = tiger.POLLIN, .revents = 0 }};
+        var pfd = [_]tiger.PollFd{.{ .fd = work_pipe[0], .events = tiger.POLLIN, .revents = 0 }};
         const prc: i32 = tiger.poll(&pfd, 1, 1000);
         if (prc == 0) continue;
         if (prc < 0) {
@@ -707,23 +910,18 @@ pub fn run_openai_server(
             if (tiger.get_errno() == tiger.EINTR) continue;
             continue;
         }
-        const client_fd: i32 = tiger.accept(listen_fd, null, null);
-        if (client_fd < 0) {
-            if (g_stop_requested.load(.acquire)) break;
-            if (tiger.get_errno() == tiger.EINTR) continue;
-            continue;
-        }
-        var nodelay: i32 = 1;
-        _ = tiger.setsockopt(client_fd, tiger.IPPROTO_TCP, tiger.TCP_NODELAY, @ptrCast(&nodelay), @sizeOf(i32));
-        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_RCVTIMEO, @ptrCast(&sock_timeout), @sizeOf(tiger.Timeval));
-        _ = tiger.setsockopt(client_fd, tiger.SOL_SOCKET, tiger.SO_SNDTIMEO, @ptrCast(&sock_timeout), @sizeOf(tiger.Timeval));
-
+        const client_fd = read_fd_from_pipe(work_pipe[0]) orelse break;
         handle_connection(client_fd, engine, tokenizer, &config, &buffers, &prng_state, &last_activity_ns);
         _ = tiger.close(client_fd);
+        g_sleeping.store(engine.sleeping, .release);
+        g_parked_slots.store(engine.parked_slot_count(), .release);
     }
 
+    g_stop_requested.store(true, .release);
     const rem_fd = g_listen_fd.swap(-1, .acq_rel);
     if (rem_fd >= 0) _ = tiger.close(rem_fd);
+    _ = tiger.pthread_join(accept_tid, null);
+    _ = tiger.close(work_pipe[0]);
     tiger.print_stdout("[server] Shutdown complete.\n", .{});
     return 0;
 }
@@ -993,6 +1191,7 @@ fn handle_chat_completions(
     var effort_buf: [32]u8 = undefined;
     var effort: []const u8 = config.default_effort;
     var has_top_effort: bool = false;
+    var has_explicit_effort: bool = false;
     var max_tokens: i32 = 16384;
     var has_max_completion_tokens: bool = false;
     var req_temp: f32 = config.default_temperature;
@@ -1006,6 +1205,7 @@ fn handle_chat_completions(
     var include_usage: bool = false;
     var enable_thinking: bool = true;
     var has_top_enable_thinking: bool = false;
+    var has_explicit_enable_thinking: bool = false;
     var req_mtp: i32 = @intCast(config.default_mtp);
     var stops: StopList = .{};
     var key_buf: [128]u8 = undefined;
@@ -1041,6 +1241,7 @@ fn handle_chat_completions(
                 if (tokenizer_mod.parse_json_string(body, &pos, &effort_buf)) |es| {
                     effort = es;
                     has_top_effort = true;
+                    has_explicit_effort = true;
                 }
             } else {
                 const start = pos;
@@ -1050,6 +1251,7 @@ fn handle_chat_completions(
                     @memcpy(effort_buf[0..raw_num.len], raw_num);
                     effort = effort_buf[0..raw_num.len];
                     has_top_effort = true;
+                    has_explicit_effort = true;
                 }
             }
         } else if (std.mem.eql(u8, k, "chat_template_kwargs")) {
@@ -1060,12 +1262,16 @@ fn handle_chat_completions(
                 if (extract_raw_field(ctk, "reasoning_effort")) |raw_e| {
                     if (raw_e.len > 0 and raw_e[0] == '"') {
                         var ep: usize = 0;
-                        if (tokenizer_mod.parse_json_string(raw_e, &ep, &effort_buf)) |es| effort = es;
+                        if (tokenizer_mod.parse_json_string(raw_e, &ep, &effort_buf)) |es| {
+                            effort = es;
+                            has_explicit_effort = true;
+                        }
                     } else {
                         const raw_num = trim_ascii_ws(raw_e);
                         if (raw_num.len > 0 and raw_num.len <= effort_buf.len and !std.mem.eql(u8, raw_num, "null")) {
                             @memcpy(effort_buf[0..raw_num.len], raw_num);
                             effort = effort_buf[0..raw_num.len];
+                            has_explicit_effort = true;
                         }
                     }
                 }
@@ -1073,7 +1279,10 @@ fn handle_chat_completions(
             if (!has_top_enable_thinking) {
                 if (extract_raw_field(ctk, "enable_thinking")) |raw_et| {
                     var tp: usize = 0;
-                    if (parse_json_bool_opt(raw_et, &tp)) |b| enable_thinking = b;
+                    if (parse_json_bool_opt(raw_et, &tp)) |b| {
+                        enable_thinking = b;
+                        has_explicit_enable_thinking = true;
+                    }
                 }
             }
         } else if (std.mem.eql(u8, k, "max_completion_tokens")) {
@@ -1102,6 +1311,7 @@ fn handle_chat_completions(
             if (parse_json_bool_opt(body, &pos)) |b| {
                 enable_thinking = b;
                 has_top_enable_thinking = true;
+                has_explicit_enable_thinking = true;
             }
         } else if (std.mem.eql(u8, k, "stream_options")) {
             const start = pos;
@@ -1133,6 +1343,15 @@ fn handle_chat_completions(
     if (!std.math.isFinite(req_loopcd_omega) or req_loopcd_omega < -1.0 or req_loopcd_omega > 2.0) req_loopcd_omega = config.default_loopcd_omega;
     if (req_loopcd_ref != 1 and req_loopcd_ref != 2) req_loopcd_ref = config.default_loopcd_ref;
     req_mtp = tiger.max_i32(0, tiger.min_i32(@intCast(constants.mtp_draft_count_max), req_mtp));
+
+    // Synchronize reasoning_effort and enable_thinking so either switch alone cleanly disables thinking:
+    // - reasoning_effort="none"/"off"/"0" disables thinking unless enable_thinking=true was explicitly passed.
+    // - enable_thinking=false sets effort="none" unless a non-none effort was explicitly passed.
+    if (!enable_thinking and !has_explicit_effort) {
+        effort = "none";
+    } else if (effort_is_none(effort) and !has_explicit_enable_thinking) {
+        enable_thinking = false;
+    }
 
     // Encode Inkling-2-Mini chat template directly into prompt_tokens:
     // server-emitted control tags use parse_special=true, while all untrusted user/tool/assistant text
@@ -1172,7 +1391,6 @@ fn handle_chat_completions(
 
     var parser = InklingStreamParser.init(tokenizer, config.raw_thinking, buffers, prng_state.*);
     parser.stream_tools = stream;
-    if (!enable_thinking) parser.section = .text;
     const turn_hints = enc_res.turn_checkpoints[0..enc_res.turn_checkpoint_count];
     prng_state.* = prng_state.* *% 6364136223846793005 +% 1;
     if (!has_seed) {
@@ -2243,7 +2461,9 @@ fn encode_chat_template_zero_alloc(
         system_prefix_tokens = @intCast(@min(out_len, std.math.maxInt(u32)));
     }
     if (!enable_thinking and !overflow) {
-        append_encoded_segment(tokenizer, "<|message_model|><|content_text|>", true, buffers, &out_len, &overflow);
+        // Close an empty thinking block rather than locking into <|content_text|>, so the model
+        // skips thinking while remaining free to emit either <|content_text|> or <|content_invoke_tool_json|>.
+        append_encoded_segment(tokenizer, "<|message_model|><|content_thinking|><|end_message|>", true, buffers, &out_len, &overflow);
     }
 
     // Keep up to the last 4 strictly-interior turn boundaries (< out_len); out_len itself
